@@ -155,6 +155,33 @@ func keyGroupRefusal(w http.ResponseWriter, who access.Identity, ref string, ms 
 	return keyModelRefusal(w, who, ref)
 }
 
+// mediaKeyRefusal formats a gateway key refusal for image/video generation.
+// When named is false (the caller omitted "model" and magpie filled in its
+// default), a 403 uses fallback instead of ref so the refusal never discloses
+// an unallowed default provider, model, or bound routing group (#8012).
+func mediaKeyRefusal(w http.ResponseWriter, who access.Identity, ref string, named bool, fallback string, isGroup bool, g provider.Group, ms []provider.Member) (int, string) {
+	var st int
+	var msg string
+	if isGroup && !groupBarred(who, g) {
+		st, msg = keyGroupRefusal(w, who, ref, ms)
+	} else {
+		st, msg = keyModelRefusal(w, who, ref)
+	}
+	if st != http.StatusForbidden {
+		return st, msg
+	}
+	if !named {
+		if isGroup && groupBarred(who, g) {
+			return http.StatusForbidden, fmt.Sprintf("The gateway key %q may not use %s: the routing group is bound to other gateway keys. Bind this key to it in the group's editor on magpie's Routing page, or use another model.", who.KeyName, fallback)
+		}
+		return http.StatusForbidden, keyModelError(who, fallback)
+	}
+	if isGroup && groupBarred(who, g) && !strings.EqualFold(ref, g.Ref()) && !strings.EqualFold(ref, provider.GroupPrefix+g.ID) {
+		return http.StatusForbidden, fmt.Sprintf("The gateway key %q may not use %s: the routing group is bound to other gateway keys. Bind this key to it in the group's editor on magpie's Routing page, or use another model.", who.KeyName, ref)
+	}
+	return st, msg
+}
+
 // keyModelRefusal is the status and message a request for ref its key may not
 // use is answered with: a 429 saying the limit and when it resets, with
 // Retry-After, when a limit of the key's spent on it is why, else

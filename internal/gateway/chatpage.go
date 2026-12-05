@@ -432,6 +432,17 @@ func (s *Server) chatASR(w http.ResponseWriter, r *http.Request) {
 		chatError(w, http.StatusNotImplemented, "voice input needs a speech-to-text model (whisper, gpt-4o-transcribe…): add a provider that serves one in magpie")
 		return
 	}
+	if keyWho, held := keyHolds(r); held || withGatewayKey(r) {
+		kind := retrievalKind("transcriptions")
+		if p, bare, ok := resolveRetrievalModel(model, kind); ok {
+			g, ms, isGroup := mediaMembers(model, kind)
+			if isGroup && !groupGiven(r, keyWho, held, g, ms) || held && !isGroup && !modelAllowed(keyWho, p, bare) {
+				st, msg := mediaKeyRefusal(w, keyWho, model, false, "speech-to-text", isGroup, g, ms)
+				chatError(w, st, msg)
+				return
+			}
+		}
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 30<<20)
 	f, hdr, err := r.FormFile("file")
 	if err != nil {
@@ -467,6 +478,17 @@ func (s *Server) chatTTS(w http.ResponseWriter, r *http.Request) {
 	if model == "" {
 		chatError(w, http.StatusNotImplemented, "reading aloud needs a text-to-speech model (tts-1, gpt-4o-mini-tts…): add a provider that serves one in magpie")
 		return
+	}
+	if keyWho, held := keyHolds(r); held || withGatewayKey(r) {
+		kind := retrievalKind("speech")
+		if p, bare, ok := resolveRetrievalModel(model, kind); ok {
+			g, ms, isGroup := mediaMembers(model, kind)
+			if isGroup && !groupGiven(r, keyWho, held, g, ms) || held && !isGroup && !modelAllowed(keyWho, p, bare) {
+				st, msg := mediaKeyRefusal(w, keyWho, model, false, "text-to-speech", isGroup, g, ms)
+				chatError(w, st, msg)
+				return
+			}
+		}
 	}
 	var in struct {
 		Text           string `json:"text"`

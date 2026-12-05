@@ -230,6 +230,12 @@ func (s *Server) servedSession(r *http.Request, to string) string {
 	if _, off := idOff(to); off {
 		return ""
 	}
+	if g, ms, isGroup := provider.FindGroup(to); isGroup {
+		if who, held := keyHolds(r); !groupGiven(r, who, held, g, ms) {
+			return ""
+		}
+		return to
+	}
 	p, model, ok := provider.Resolve(to)
 	if !ok {
 		return ""

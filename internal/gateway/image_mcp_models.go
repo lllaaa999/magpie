@@ -164,13 +164,18 @@ func mediaModelProp(video bool, shown []string, def string) map[string]any {
 		what = "video"
 	}
 	d := "The " + what + " model to use, as provider/model."
+	defShown := def != "" && slices.Contains(shown, def)
 	switch {
 	case def == "":
 		d += " Leave it out: none is set up in Magpie."
-	case video:
+	case video && defShown:
 		d += " Leave it out to use the video model set up in Magpie (now " + def + ")."
-	default:
+	case video:
+		d += " Leave it out to use the default video model set up in Magpie."
+	case defShown:
 		d += " Leave it out to use the one set in Magpie (Settings → Models → Images → Image generation; now " + def + ")."
+	default:
+		d += " Leave it out to use the default image model set in Magpie."
 	}
 	prop := map[string]any{"type": "string"}
 	switch n := len(shown); {
@@ -213,7 +218,19 @@ func pickMediaModel(tool, asked string, video bool, all, shown []string, def str
 			return same[0], nil
 		case 0:
 		default:
-			return "", fmt.Errorf("%s: more than one provider has %q; name it with its provider: %s", tool, asked, strings.Join(same, ", "))
+			// Never reveal provider names outside the caller's allowed list.
+			var visible []string
+			for _, ref := range same {
+				if slices.Contains(shown, ref) {
+					visible = append(visible, ref)
+				}
+			}
+			if len(visible) == 1 {
+				return visible[0], nil
+			}
+			if len(visible) > 1 {
+				return "", fmt.Errorf("%s: more than one provider has %q; name it with its provider: %s", tool, asked, strings.Join(visible, ", "))
+			}
 		}
 	}
 	if p, id, ok := provider.Resolve(asked); ok && strings.Contains(asked, "/") && p.On() && !p.DecideOnly() {
@@ -236,7 +253,10 @@ func pickMediaModel(tool, asked string, video bool, all, shown []string, def str
 	if len(list) > 100 {
 		list, more = list[:100], ", and "+strconv.Itoa(len(shown)-100)+" more"
 	}
-	return "", fmt.Errorf("%s: %q isn't %s model that can be used here. Pick one of: %s%s; or leave model out to use the default (%s)", tool, asked, a, strings.Join(list, ", "), more, def)
+	if slices.Contains(shown, def) {
+		return "", fmt.Errorf("%s: %q isn't %s model that can be used here. Pick one of: %s%s; or leave model out to use the default (%s)", tool, asked, a, strings.Join(list, ", "), more, def)
+	}
+	return "", fmt.Errorf("%s: %q isn't %s model that can be used here. Pick one of: %s%s; or leave model out to use the default", tool, asked, a, strings.Join(list, ", "), more)
 }
 
 // mediaModelFor is the model r's call of tool asked for (pickMediaModel),

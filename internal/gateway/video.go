@@ -1136,7 +1136,7 @@ func (s *Server) videosCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, provider.Chat, code, msg)
 		s.record(call)
 	}
-	named := f.Model != "" // a gateway key's models hold one the caller names (#882)
+	named := f.Model != ""
 	if f.Model == "" {
 		m, ok := videomaker()
 		if !ok {
@@ -1170,18 +1170,15 @@ func (s *Server) videosCreate(w http.ResponseWriter, r *http.Request) {
 		r = heldByGroup(r, g) // held to the group's accounts, if it is
 	}
 	keyWho, keyHeld := keyHolds(r)
-	if named && (isGroup && !groupGiven(r, keyWho, keyHeld, g, ms) || keyHeld && !isGroup && !modelAllowed(keyWho, p, model)) {
+	if isGroup && !groupGiven(r, keyWho, keyHeld, g, ms) || keyHeld && !isGroup && !modelAllowed(keyWho, p, model) {
 		// a group's limit spent is its image (video) members', which a
-		// chat's FindGroup leaves out (provider.MakesOnly)
-		if isGroup && !groupBarred(keyWho, g) {
-			fail(keyGroupRefusal(w, keyWho, f.Model, ms))
-			return
-		}
-		fail(keyModelRefusal(w, keyWho, f.Model))
+		// chat's FindGroup leaves out (provider.MakesOnly); an omitted
+		// model is held to the key too (#8012), without naming the default.
+		fail(mediaKeyRefusal(w, keyWho, f.Model, named, "the default video model", isGroup, g, ms))
 		return
 	}
 	if msg, off := modelOff(p, model, f.Model); off { // disabled by the user (#1867)
-		fail(403, msg)
+		fail(403, toldOff(r, f.Model, msg))
 		return
 	}
 	// the models to start the video on, the next asked while one fails: a
@@ -1200,7 +1197,7 @@ func (s *Server) videosCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		t := s.drawingTries(keyRouted(access.Caller(r.Context()), g), ms, keeps, servesKind(provider.KindVideo))
 		if len(t) == 0 && keeps != nil {
-			fail(keyGroupRefusal(w, keyWho, f.Model, ms))
+			fail(mediaKeyRefusal(w, keyWho, f.Model, named, "the default video model", true, g, ms))
 			return
 		}
 		if len(t) > 0 {

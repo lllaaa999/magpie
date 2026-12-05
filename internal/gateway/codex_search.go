@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -67,6 +68,10 @@ func (s *Server) alphaSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) alphaSearchBody(w http.ResponseWriter, r *http.Request, body []byte) {
+	s.alphaSearchBodyAs(w, r, body, "")
+}
+
+func (s *Server) alphaSearchBodyAs(w http.ResponseWriter, r *http.Request, body []byte, asked string) {
 	var q alphaSearchRequest
 	if err := json.Unmarshal(body, &q); err != nil {
 		writeError(w, provider.Responses, http.StatusBadRequest, "magpie couldn't read the web search request: "+err.Error())
@@ -74,6 +79,14 @@ func (s *Server) alphaSearchBody(w http.ResponseWriter, r *http.Request, body []
 	}
 	if q.Model == "" {
 		writeError(w, provider.Responses, http.StatusBadRequest, "the web search request names no model")
+		return
+	}
+	if asked == "" {
+		asked = q.Model
+	}
+	// A restricted gateway key (#882, #8012) must not fall through to
+	// magpie's webSearch when its model is forbidden or unknown.
+	if s.alphaSearchHeld(w, r, q.Model, asked) {
 		return
 	}
 	note := ""
@@ -98,6 +111,103 @@ func (s *Server) alphaSearchBody(w http.ResponseWriter, r *http.Request, body []
 		note = ts[0].p.Name + "'s web search failed (" + why + "); magpie searched in its place.\n\n"
 	}
 	s.alphaSearchHere(w, r, q, note)
+}
+
+// alphaSearchHeld refuses an /alpha/search request whose calling gateway key
+// is not allowed to use the named model, group, or account (or names an
+// unknown model while held to a model list), before falling through to
+// alphaSearchHere/webSearch (#8012).
+func (s *Server) alphaSearchHeld(w http.ResponseWriter, r *http.Request, ref, asked string) bool {
+	keyWho, keyHeld := keyHolds(r)
+	accWho, accHeld := accountHolds(r)
+	withKey := withGatewayKey(r)
+	if !keyHeld && !withKey && !accHeld {
+		return false
+	}
+	refuse := func(code int, msg string) bool {
+		who := callerOf(r)
+		s.record(Call{
+			Time: time.Now(), From: provider.Responses, To: provider.Responses,
+			Model: asked, Agent: who.agent, Via: who.via, Kind: "web_search",
+			Status: code, Error: msg, headers: headerLogOf(r.Context()),
+		})
+		writeError(w, provider.Responses, code, msg)
+		return true
+	}
+	ref = unprefixed(ref)
+	if !provider.IsGroupRef(ref) {
+		if gid, ok := keyGroupFor(r, ref); ok {
+			ref = gid
+		}
+	}
+	if sid, ok := provider.AutoStandIn(ref); ok {
+		ref = sid
+	}
+	if g, ms, isGroup := provider.FindGroup(ref); isGroup {
+		if !groupGiven(r, keyWho, keyHeld, g, ms) {
+			st, msg := keyModelRefusal(w, keyWho, ref)
+			if st == http.StatusForbidden {
+				if groupBarred(keyWho, g) {
+					if !strings.EqualFold(asked, g.Ref()) && !strings.EqualFold(asked, provider.GroupPrefix+g.ID) {
+						msg = fmt.Sprintf("The gateway key %q may not use %s: the routing group is bound to other gateway keys. Bind this key to it in the group's editor on magpie's Routing page, or use another model.", keyWho.KeyName, asked)
+					}
+				} else if asked != ref {
+					msg = keyModelError(keyWho, asked)
+				}
+			}
+			return refuse(st, msg)
+		}
+		if keyHeld {
+			keeps := groupKeeps(keyWho, g, ms)
+			if len(keeps) == 0 {
+				st, msg := keyGroupRefusal(w, keyWho, asked, ms)
+				return refuse(st, msg)
+			}
+			if accHeld && !slices.ContainsFunc(ms, func(m provider.Member) bool {
+				return keeps[m.Provider.ID+"/"+m.Model] && accountServes(accWho, m.Provider, m.Model)
+			}) {
+				return refuse(http.StatusForbidden, keyAccountsError(accWho, asked))
+			}
+		} else if accHeld {
+			if !slices.ContainsFunc(ms, func(m provider.Member) bool {
+				return accountServes(accWho, m.Provider, m.Model)
+			}) {
+				return refuse(http.StatusForbidden, keyAccountsError(accWho, asked))
+			}
+		}
+		return false
+	}
+	if p, model, ok := provider.Resolve(ref); ok {
+		if keyHeld && !modelAllowed(keyWho, p, model) {
+			st, msg := keyModelRefusal(w, keyWho, p.ID+"/"+model)
+			if st == http.StatusForbidden && asked != p.ID+"/"+model {
+				msg = keyModelError(keyWho, asked)
+			}
+			return refuse(st, msg)
+		}
+		if accHeld && !accountServes(accWho, p, model) {
+			return refuse(http.StatusForbidden, keyAccountsError(accWho, asked))
+		}
+		return false
+	}
+	if keyHeld {
+		if msg, off := idOff(ref); off {
+			if nameTold(r, asked) {
+				return refuse(http.StatusForbidden, msg)
+			}
+			return refuse(http.StatusNotFound, unknownModel(r, asked, ""))
+		}
+		if off, isOff := provider.SwitchedOff(ref); isOff && nameTold(r, asked) {
+			return refuse(http.StatusNotFound, switchedOff(off, asked))
+		}
+		return refuse(http.StatusNotFound, unknownModel(r, asked, ""))
+	}
+	if withKey {
+		if g, found := namedGroup(ref); found && groupBarred(keyWho, g) {
+			return refuse(http.StatusNotFound, unknownModel(r, asked, ""))
+		}
+	}
+	return false
 }
 
 // searchTarget is where a web.run search goes: the provider, its model

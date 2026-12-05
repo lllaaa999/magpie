@@ -746,11 +746,11 @@ func (s *Server) images(edit bool) http.HandlerFunc {
 			writeError(w, provider.Chat, code, msg)
 			s.record(call)
 		}
-		named := d.Model != "" // a gateway key's models hold one the caller names (#882)
+		named := d.Model != ""
 		if d.Model == "" {
 			m, ok := drawer()
 			if !ok {
-				if v := DrawerMissing(); v != "" {
+				if v := DrawerMissing(); v != "" && nameTold(r, v) {
 					fail(400, fmt.Sprintf("no model to draw with: the Image generation model picked in magpie's Settings, %q, isn't set up any more: pick another in Settings → Models → Image generation, or name one", v))
 					return
 				}
@@ -777,18 +777,15 @@ func (s *Server) images(edit bool) http.HandlerFunc {
 			r = heldByGroup(r, g) // held to the group's accounts, if it is
 		}
 		keyWho, keyHeld := keyHolds(r)
-		if named && (isGroup && !groupGiven(r, keyWho, keyHeld, g, ms) || keyHeld && !isGroup && !modelAllowed(keyWho, p, model)) {
+		if isGroup && !groupGiven(r, keyWho, keyHeld, g, ms) || keyHeld && !isGroup && !modelAllowed(keyWho, p, model) {
 			// a group's limit spent is its image (video) members', which a
-			// chat's FindGroup leaves out (provider.MakesOnly)
-			if isGroup && !groupBarred(keyWho, g) {
-				fail(keyGroupRefusal(w, keyWho, d.Model, ms))
-				return
-			}
-			fail(keyModelRefusal(w, keyWho, d.Model))
+			// chat's FindGroup leaves out (provider.MakesOnly); an omitted
+			// model is held to the key too (#8012), without naming the default.
+			fail(mediaKeyRefusal(w, keyWho, d.Model, named, "the default image model", isGroup, g, ms))
 			return
 		}
 		if msg, off := modelOff(p, model, d.Model); off { // disabled by the user (#1867)
-			fail(403, msg)
+			fail(403, toldOff(r, d.Model, msg))
 			return
 		}
 		// the models to draw on, the next asked while one fails: a routing
@@ -806,7 +803,7 @@ func (s *Server) images(edit bool) http.HandlerFunc {
 			}
 			t := s.drawingTries(keyRouted(access.Caller(r.Context()), g), ms, keeps, drawsModel)
 			if len(t) == 0 && keeps != nil {
-				fail(keyGroupRefusal(w, keyWho, d.Model, ms))
+				fail(mediaKeyRefusal(w, keyWho, d.Model, named, "the default image model", true, g, ms))
 				return
 			}
 			if len(t) > 0 {

@@ -310,7 +310,7 @@ func (s *Server) codexTitle(w http.ResponseWriter, r *http.Request, body []byte,
 	}
 	ctx := context.WithValue(r.Context(), titleCheckKey{}, check)
 	ctx = context.WithValue(ctx, titleShapeKey{}, &shape)
-	if to == settings.Shared().CodexTitles {
+	if chosen := settings.Shared().CodexTitles; chosen != "" && to == chosen {
 		// the model picked for titles in magpie's settings, not by the
 		// caller's key (#882)
 		ctx = magpieChose(ctx)
@@ -361,7 +361,8 @@ func (s *Server) codexDescription(w http.ResponseWriter, r *http.Request, body [
 		s.sentNowhere(w, r, body, "Descriptions off", "Codex descriptions are off in Codex's settings on magpie's Agents page: answered with no description, sent nowhere", nil)
 		return
 	}
-	s.codexShaped(w, r, body, to, "description", true, descriptionJSON, noDescription)
+	chosen := settings.Shared().CodexDescriptions
+	s.codexShaped(w, r, body, to, "description", chosen != "" && to == chosen, descriptionJSON, noDescription)
 }
 
 // codexSummary answers a thread_summary request as codexSummariesTo says,
@@ -453,7 +454,7 @@ func (s *Server) codexPrediction(w http.ResponseWriter, r *http.Request, body []
 		return ""
 	}
 	ctx := context.WithValue(r.Context(), titleCheckKey{}, check)
-	if to == settings.Shared().CodexPredictions {
+	if chosen := settings.Shared().CodexPredictions; chosen != "" && to == chosen {
 		ctx = magpieChose(ctx)
 	}
 	s.serve(rec, r.WithContext(ctx), provider.Responses, codexSideEffort(withModel(body, to), to))

@@ -102,6 +102,7 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 		// own models goes through magpie's accounts when its turns do
 		// (codexAccounts), else on as it came
 		model := modelOf(body)
+		asked := model
 		if !strings.Contains(model, "/") {
 			id, ok := codexAccounts(r, model)
 			if !ok {
@@ -109,7 +110,7 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 			}
 			body = withModel(body, id)
 		}
-		s.alphaSearchBody(w, r, body)
+		s.alphaSearchBodyAs(w, r, body, asked)
 		return
 	case r.Method == http.MethodPost && (rest == "/responses" || rest == "/responses/compact"):
 		var model string
@@ -2848,6 +2849,37 @@ func (s *Server) codexModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	all := codexMerged(own, cached)
+	if who, held := keyListHolds(r); held || withGatewayKey(r) && provider.GroupsBound() {
+		allowed := map[string]bool{}
+		for _, e := range keyListed(r, provider.CatalogOf("codex"), provider.ModelOff("codex")) {
+			allowed[e.ID] = true
+			if e.Group != "" {
+				allowed[provider.CanonicalRef(e.ID)] = true
+			}
+		}
+		filtered := make([]any, 0, len(all))
+		for _, m := range all {
+			o, ok := m.(map[string]any)
+			if !ok {
+				continue
+			}
+			slug, _ := o["slug"].(string)
+			if slug == "" {
+				continue
+			}
+			if allowed[slug] {
+				filtered = append(filtered, m)
+				continue
+			}
+			// Bare ChatGPT backend entries are only kept when the key may use codex/<slug>.
+			if !strings.Contains(slug, "/") {
+				if p, bare, ok := provider.Resolve("codex/" + slug); ok && (!held || modelAllowed(who, p, bare)) && accountServes(who, p, bare) {
+					filtered = append(filtered, m)
+				}
+			}
+		}
+		all = filtered
+	}
 	// the list is the backend's and magpie's, and so is its ETag
 	w.Header().Set("ETag", codexcat.WithTag(etag, codexListTag()))
 	writeJSON(w, 200, map[string]any{"models": all})

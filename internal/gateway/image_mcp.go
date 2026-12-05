@@ -363,8 +363,15 @@ func (s *Server) imageDraw(r *http.Request, raw json.RawMessage, base string) (*
 		path = "/v1/images/edits"
 	}
 	// the drawing goes on when the call has answered: a job of its own,
-	// with the call's caller (its key, its agent) but not its end
-	in := inProcess(r, context.WithoutCancel(r.Context()), http.MethodPost, path, body)
+	// with the call's caller (its key, its agent) but not its end.
+	// When the MCP caller omitted model, magpie-image uses the model magpie
+	// is set to use (magpieChose, matching magpie-vision in docs/reference.md);
+	// a named model stays held by Key.Models.
+	inCtx := context.WithoutCancel(r.Context())
+	if strings.TrimSpace(a.Model) == "" {
+		inCtx = magpieChose(inCtx)
+	}
+	in := inProcess(r, inCtx, http.MethodPost, path, body)
 	j := s.imageMCPStart(who.KeyID, mcpUseOf(r.Context()), func() map[string]any {
 		defer release()
 		ctx, cancel := context.WithTimeout(in.Context(), imageMCPJobMost)
@@ -546,7 +553,11 @@ func (s *Server) imageMCPFilm(r *http.Request, raw json.RawMessage) map[string]a
 	}
 	body, _ := json.Marshal(req)
 	rec := &replyRecorder{header: http.Header{}}
-	s.videosCreate(rec, inProcess(r, r.Context(), http.MethodPost, "/v1/videos", body))
+	inCtx := r.Context()
+	if strings.TrimSpace(a.Model) == "" {
+		inCtx = magpieChose(inCtx)
+	}
+	s.videosCreate(rec, inProcess(r, inCtx, http.MethodPost, "/v1/videos", body))
 	release()
 	if rec.code() != http.StatusOK {
 		return toolResult("no video: "+imageMCPSaid(rec.body.Bytes()), true)
