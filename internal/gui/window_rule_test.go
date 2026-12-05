@@ -1,6 +1,9 @@
 package gui
 
 import (
+	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -188,5 +191,209 @@ func TestKeepsPlace(t *testing.T) {
 		if got := keepsPlace(c.goos, c.env); got != c.want {
 			t.Errorf("%s: keepsPlace = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// Corrupt or extreme saved coordinates (e.g. near math.MaxInt or Windows'
+// minimised sentinel -32000,-32000) must never overflow overlap() into a false
+// positive monitor hit.
+func TestOpenAtOverflowCorruptCoords(t *testing.T) {
+	screen := area{0, 0, 1920, 1040}
+	for _, c := range []struct {
+		name  string
+		saved []int
+		w, h  int
+	}{
+		{"x near MaxInt", []int{math.MaxInt - 50, 100}, 800, 600},
+		{"y near MaxInt", []int{100, math.MaxInt - 50}, 800, 600},
+		{"x at MinInt", []int{math.MinInt, 100}, 800, 600},
+		{"windows minimised sentinel", []int{-32000, -32000}, 800, 600},
+	} {
+		if x, y, ok := openAt(c.saved, c.w, c.h, []area{screen}); ok {
+			t.Errorf("%s: openAt(%v) = (%d, %d, true), want false", c.name, c.saved, x, y)
+		}
+	}
+}
+
+// Windows multi-monitor restore: fits an oversized window to its target screen
+// before clamping its position (mixed-DPI or DPI scale-up), preserves valid
+// negative-coordinate monitors, and falls back to the centre of the primary
+// screen's work area (clearing top/left taskbars) when a monitor is unplugged.
+func TestPlanWindowWindowsMultiMonitor(t *testing.T) {
+	primary := area{0, 48, 1280, 672}      // 150% DPI laptop with 48px top taskbar
+	right4K := area{1280, 0, 1920, 1040}   // 4K external monitor to the right
+	left := area{-1920, -100, 1920, 1040}  // external monitor to the left, higher
+	smallRight := area{1280, 0, 1024, 600} // secondary after DPI raised to 200%
+
+	for _, c := range []struct {
+		name        string
+		savedAt     []int
+		w, h        int
+		sw, sh      int
+		areas       []area
+		primary     area
+		fitToScreen bool
+		want        windowPlan
+	}{
+		{
+			name:        "secondary monitor DPI increased fits then clamps in one pass",
+			savedAt:     []int{1400, 80},
+			w:           1200,
+			h:           800,
+			areas:       []area{primary, smallRight},
+			primary:     primary,
+			fitToScreen: true,
+			want:        windowPlan{w: 1024, h: 600, resized: true, x: 1280, y: 0, move: true},
+		},
+		{
+			name:        "left negative-coord monitor preserved when connected",
+			savedAt:     []int{-1500, -20},
+			w:           900,
+			h:           650,
+			areas:       []area{primary, left},
+			primary:     primary,
+			fitToScreen: true,
+			want:        windowPlan{w: 900, h: 650, resized: false, x: -1500, y: -20, move: true},
+		},
+		{
+			name:        "right monitor unplugged centres inside primary work area below top taskbar",
+			savedAt:     []int{1600, 120},
+			w:           900,
+			h:           600,
+			areas:       []area{primary},
+			primary:     primary,
+			fitToScreen: true,
+			want:        windowPlan{w: 900, h: 600, resized: false, x: 190, y: 84, move: true, fallback: true},
+		},
+		{
+			name:        "right monitor unplugged and oversized fits and centres cleanly in primary",
+			savedAt:     []int{1600, 120},
+			w:           1600,
+			h:           900,
+			areas:       []area{primary},
+			primary:     primary,
+			fitToScreen: true,
+			want:        windowPlan{w: 1280, h: 672, resized: true, x: 0, y: 48, move: true, fallback: true},
+		},
+		{
+			name:        "partially overhanging right monitor clamped onto it",
+			savedAt:     []int{2600, 700},
+			w:           900,
+			h:           600,
+			areas:       []area{primary, right4K},
+			primary:     primary,
+			fitToScreen: true,
+			want:        windowPlan{w: 900, h: 600, resized: false, x: 2300, y: 440, move: true},
+		},
+		{
+			name:        "no saved position and oversized fits and centres in primary",
+			savedAt:     nil,
+			w:           1600,
+			h:           900,
+			areas:       []area{primary},
+			primary:     primary,
+			fitToScreen: true,
+			want:        windowPlan{w: 1280, h: 672, resized: true, x: 0, y: 48, move: true, fallback: true},
+		},
+		{
+			name:        "macOS leaves oversized resize to OS and suppresses zoom",
+			savedAt:     []int{100, 50},
+			w:           1600,
+			h:           900,
+			areas:       []area{primary},
+			primary:     primary,
+			fitToScreen: false,
+			want:        windowPlan{w: 1600, h: 900, resized: false, x: 0, y: 48, move: true, fitted: true},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := planWindow(c.savedAt, c.w, c.h, c.sw, c.sh, c.areas, c.primary, c.fitToScreen)
+			if got != c.want {
+				t.Fatalf("planWindow = %+v, want %+v", got, c.want)
+			}
+		})
+	}
+}
+
+// settleAtOn ignores off-screen coordinates (such as Windows' minimised
+// sentinel -32000,-32000) when current monitors are known, preserving the
+// user's last valid WindowAt.
+func TestSettleAtOnRejectsOffScreenAndMinimisedSentinel(t *testing.T) {
+	areas := []area{{0, 0, 1920, 1040}, {-1920, 0, 1920, 1040}}
+	s := settings.Settings{WindowAt: []int{200, 150}}
+
+	if settleAtOn(&s, -32000, -32000, 900, 650, areas) {
+		t.Fatal("minimised sentinel (-32000,-32000) overwrote saved WindowAt")
+	}
+	if !slices.Equal(s.WindowAt, []int{200, 150}) {
+		t.Fatalf("WindowAt = %v, want [200 150]", s.WindowAt)
+	}
+	if settleAtOn(&s, 5000, 5000, 900, 650, areas) {
+		t.Fatal("off-screen coordinates overwrote saved WindowAt")
+	}
+	if !settleAtOn(&s, -1400, 120, 900, 650, areas) || !slices.Equal(s.WindowAt, []int{-1400, 120}) {
+		t.Fatalf("valid left-monitor position not kept: %v", s.WindowAt)
+	}
+}
+
+// Full save/restore persistence round-trip, KeepOwn per-machine semantics,
+// and corrupt/unreadable settings.json safety ("unknown", never overwrites,
+// never panics).
+func TestKeepWindowStatePersistenceAndCorruptFile(t *testing.T) {
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	t.Setenv("USERPROFILE", h)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
+	t.Setenv("APPDATA", filepath.Join(h, "AppData", "Roaming"))
+
+	areas := []area{{0, 0, 1920, 1040}, {1920, 0, 2560, 1400}}
+
+	// Save size and position atomically on monitor 2
+	if err := keepWindowState(1200, 820, 2560, 1400, false, true, 2100, 140, areas); err != nil {
+		t.Fatalf("keepWindowState: %v", err)
+	}
+	got, ok := loadWindowPrefs()
+	if !ok {
+		t.Fatal("loadWindowPrefs returned ok=false on valid settings")
+	}
+	if !slices.Equal(got.Window, []int{1200, 820}) || !slices.Equal(got.WindowAt, []int{2100, 140}) || got.WindowMaximised {
+		t.Fatalf("restored = Window:%v WindowAt:%v Max:%v", got.Window, got.WindowAt, got.WindowMaximised)
+	}
+
+	// KeepOwn preserves this machine's window geometry when remote/synced settings arrive
+	incoming := settings.Settings{Window: []int{700, 500}, WindowAt: []int{10, 10}, WindowMaximised: true}
+	incoming.KeepOwn(got)
+	if !slices.Equal(incoming.Window, []int{1200, 820}) || !slices.Equal(incoming.WindowAt, []int{2100, 140}) || incoming.WindowMaximised {
+		t.Fatalf("KeepOwn did not preserve local window state: Window:%v WindowAt:%v Max:%v", incoming.Window, incoming.WindowAt, incoming.WindowMaximised)
+	}
+
+	// Minimised sentinel via keepWindowPlace must NOT clobber saved WindowAt
+	if err := keepWindowPlace(-32000, -32000, 1200, 820, areas); err != nil {
+		t.Fatalf("keepWindowPlace sentinel: %v", err)
+	}
+	if after, ok := loadWindowPrefs(); !ok || !slices.Equal(after.WindowAt, []int{2100, 140}) {
+		t.Fatalf("sentinel clobbered WindowAt: ok=%v WindowAt=%v", ok, after.WindowAt)
+	}
+
+	// Corrupt/unreadable settings.json: treated as unknown, never panics, never overwritten
+	corrupt := []byte("{not valid json")
+	if err := os.MkdirAll(filepath.Dir(settings.Path()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settings.Path(), corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loadWindowPrefs(); ok {
+		t.Fatal("loadWindowPrefs returned ok=true for corrupt settings.json")
+	}
+	if err := keepWindowState(1000, 700, 1920, 1040, false, true, 100, 100, areas); err == nil {
+		t.Fatal("keepWindowState succeeded over corrupt settings.json")
+	}
+	if err := keepWindowPlace(100, 100, 1000, 700, areas); err == nil {
+		t.Fatal("keepWindowPlace succeeded over corrupt settings.json")
+	}
+	if raw, err := os.ReadFile(settings.Path()); err != nil || string(raw) != string(corrupt) {
+		t.Fatalf("corrupt settings.json was modified: %q (%v)", raw, err)
 	}
 }

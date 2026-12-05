@@ -82,7 +82,11 @@ var (
 			screensErr = errors.New("GetDpiForMonitor failed")
 			return 0
 		}
-		screensRead = append(screensRead, wailsScreen(hMonitor, &info, float32(dpiX)/96))
+		scale := float32(dpiX) / 96
+		if scale <= 0 {
+			scale = 1
+		}
+		screensRead = append(screensRead, wailsScreen(hMonitor, &info, scale))
 		return 1
 	})
 )

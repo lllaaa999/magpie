@@ -33,18 +33,19 @@ func (h *host) makeMain(url string) *application.WebviewWindow {
 	// the window opens at the size it was last given, no smaller than its
 	// page's least at the text size (window_rule.go); maximised again, if it
 	// was: on Linux as it is made, elsewhere once it is first shown
-	// (placeMain)
+	// (placeMain). An unreadable settings file is unknown and uses defaults.
 	minW, minH := windowMin(z, 0, 0)
-	width, height := openSize(settings.Load().Window, minW, minH)
+	saved, savedOK := loadWindowPrefs()
+	width, height := openSize(saved.Window, minW, minH)
 	state := application.WindowStateNormal
-	if runtime.GOOS == "linux" && settings.Shared().WindowMaximised {
+	if runtime.GOOS == "linux" && savedOK && saved.WindowMaximised {
 		state = application.WindowStateMaximised
 	}
 	// Windows' title bar in the page's colour from the first frame; the
 	// page keeps it so as its theme changes (TintTitleBar)
 	winOpts, winBg := windowChrome(cmp.Or(os.Getenv("MAGPIE_THEME"), settings.Shared().Theme))
 	// pinned above other windows, as the title bar's pin left it (ontop.go)
-	onTop := settings.Load().OnTop && canOnTop(runtime.GOOS, os.Getenv)
+	onTop := savedOK && saved.OnTop && canOnTop(runtime.GOOS, os.Getenv)
 	w := h.app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:             "main",
 		Title:            "magpie",
@@ -83,39 +84,34 @@ func (h *host) makeMain(url string) *application.WebviewWindow {
 		})
 	}
 	// A resize is kept once it settles (settle): the size, or that the
-	// window is maximised. Nothing is kept of a window not placed and shown
-	// yet (placeMain: a text size can resize it, unmaximised as yet), one
-	// let go (0×0), or one full screen or minimised, which keeps what was
-	// kept before it went so; nor, on Linux, of one hidden by then, since
-	// X11 drops a hidden window's maximised state.
-	var resized *time.Timer
+	// window is maximised, plus its position in one atomic settings.Edit.
+	// Nothing is kept of a window not placed and shown yet (placeMain), one
+	// let go (0×0 or gone), or one full screen or minimised, which keeps what
+	// was kept before it went so; nor, on Linux, of one hidden by then, since
+	// X11 drops a hidden window's maximised state. The snapshot is read on the
+	// main thread so it can never race with teardown or read a torn state.
+	var (
+		boundsMu sync.Mutex
+		resized  *time.Timer
+		moved    *time.Timer
+	)
 	w.OnWindowEvent(events.Common.WindowDidResize, func(*application.WindowEvent) {
+		boundsMu.Lock()
 		if resized != nil {
 			resized.Stop()
 		}
-		resized = time.AfterFunc(500*time.Millisecond, func() {
-			if h.placed.Load() != w || w.IsFullscreen() || w.IsMinimised() || runtime.GOOS == "linux" && !w.IsVisible() {
-				return
-			}
-			wd, ht := w.Size()
-			if wd == 0 {
-				return
-			}
-			sw, sh := fitScreen(w)
-			if s := settings.Load(); settle(&s, wd, ht, sw, sh, w.IsMaximised()) {
-				settings.Save(s)
-			}
-			h.keepAt(w) // a resize by the top or left edge moves it too
-		})
+		resized = time.AfterFunc(500*time.Millisecond, func() { h.persistResize(w) })
+		boundsMu.Unlock()
 	})
-	// A move is kept once it settles too (keepAt), so the window opens
+	// A move is kept once it settles too (persistMove), so the window opens
 	// where it was left after a restart, an update's included.
-	var moved *time.Timer
 	w.OnWindowEvent(events.Common.WindowDidMove, func(*application.WindowEvent) {
+		boundsMu.Lock()
 		if moved != nil {
 			moved.Stop()
 		}
-		moved = time.AfterFunc(500*time.Millisecond, func() { h.keepAt(w) })
+		moved = time.AfterFunc(500*time.Millisecond, func() { h.persistMove(w) })
+		boundsMu.Unlock()
 	})
 	// Closing the window keeps the tray alive; quitting is a menu action.
 	// Any window no longer held as h.main (let go by lightweight mode,
@@ -491,78 +487,126 @@ func (h *host) placeMain(w *application.WebviewWindow) {
 }
 
 // placeAt is placeMain short of maximising: it puts the window where and at
-// the size it was left, and says whether it is to be maximised.
+// the size it was left (fitted and clamped in a single pass on Windows), and
+// says whether it is to be maximised.
 func (h *host) placeAt(w *application.WebviewWindow) (maximise bool) {
 	if h.placed.Swap(w) == w {
 		return false
 	}
-	// where it was left, on a screen there now (putBack)
-	put := h.putBack(w)
+	s, ok := loadWindowPrefs()
 	if runtime.GOOS == "linux" || w.IsMaximised() {
+		if ok && len(s.WindowAt) == 2 && keepsPlace(runtime.GOOS, os.Getenv) {
+			wd, ht := w.Size()
+			areas, _ := screenWorkAreas(h.app.Screen.GetAll())
+			if x, y, hit := openAt(s.WindowAt, wd, ht, areas); hit {
+				w.SetPosition(x, y)
+			}
+		}
 		return false
 	}
 	wd, ht := w.Size()
 	sw, sh := h.mainRoom(w)
-	fw, fh, fitted := fitRoom(wd, ht, sw, sh)
-	if fitted && runtime.GOOS == "windows" {
-		w.SetSize(fw, fh)
-		if !put || !h.putBack(w) {
-			w.Center()
+	areas, primary := screenWorkAreas(h.app.Screen.GetAll())
+	var savedAt []int
+	if ok && keepsPlace(runtime.GOOS, os.Getenv) {
+		savedAt = s.WindowAt
+	}
+	plan := planWindow(savedAt, wd, ht, sw, sh, areas, primary, runtime.GOOS == "windows")
+	if plan.resized {
+		w.SetSize(plan.w, plan.h)
+	}
+	if plan.move {
+		w.SetPosition(plan.x, plan.y)
+	} else if plan.resized && runtime.GOOS == "windows" {
+		w.Center()
+	}
+	return ok && s.WindowMaximised && !plan.fitted
+}
+
+// persistResize snapshots the settled size, maximised state and position on
+// the main thread and writes them in one atomic settings.Edit.
+func (h *host) persistResize(w *application.WebviewWindow) {
+	var (
+		ok, maximised, keepPos bool
+		wd, ht, sw, sh, x, y   int
+		areas                  []area
+	)
+	application.InvokeSync(func() {
+		if h.main != w || h.gone.Load() == w || h.placed.Load() != w {
+			return
 		}
-		fitted = false
-	}
-	return settings.Shared().WindowMaximised && !fitted
-}
-
-// putBack moves the main window, not shown yet, to where it was last left
-// (settings.WindowAt), whole on a screen there now (openAt), and says
-// whether it did; on the main thread. Nothing kept, or no screen there now
-// holding any of it, leaves it where the system put it, centred.
-func (h *host) putBack(w *application.WebviewWindow) bool {
-	s, err := settings.LoadChecked()
-	if err != nil || len(s.WindowAt) != 2 || !keepsPlace(runtime.GOOS, os.Getenv) {
-		return false // an unreadable file is no place known
-	}
-	wd, ht := w.Size()
-	x, y, ok := openAt(s.WindowAt, wd, ht, workAreas(h.app.Screen.GetAll()))
-	if ok {
-		w.SetPosition(x, y)
-	}
-	return ok
-}
-
-// keepAt keeps where the main window has been moved to (settleAt): only a
-// window placed and shown (placeMain), up, and not maximised, full screen
-// or minimised, which are the screen's place and not one the user gave it
-// (Windows puts a minimised window at -32000, -32000).
-func (h *host) keepAt(w *application.WebviewWindow) {
-	if h.placed.Load() != w || !keepsPlace(runtime.GOOS, os.Getenv) || w.IsFullscreen() || w.IsMinimised() || w.IsMaximised() || !w.IsVisible() {
+		if w.IsFullscreen() || w.IsMinimised() || runtime.GOOS == "linux" && !w.IsVisible() {
+			return
+		}
+		wd, ht = w.Size()
+		if wd == 0 || ht == 0 {
+			return
+		}
+		sw, sh = fitScreen(w)
+		maximised = w.IsMaximised()
+		if !maximised && w.IsVisible() && keepsPlace(runtime.GOOS, os.Getenv) {
+			x, y = w.Position()
+			areas, _ = screenWorkAreas(h.app.Screen.GetAll())
+			keepPos = true
+		}
+		ok = true
+	})
+	if !ok {
 		return
 	}
-	if wd, _ := w.Size(); wd == 0 {
-		return // let go by lightweight mode
-	}
-	x, y := w.Position()
-	s, err := settings.LoadChecked()
-	if err != nil {
-		return // unreadable: left as it is, not written over
-	}
-	if settleAt(&s, x, y) {
-		if err := settings.Save(s); err != nil {
-			log.Println("window: keeping its place:", err)
-		}
+	if err := keepWindowState(wd, ht, sw, sh, maximised, keepPos, x, y, areas); err != nil {
+		log.Println("window: keeping its size:", err)
 	}
 }
 
-// workAreas is the screens' work areas as openAt takes them.
-func workAreas(screens []*application.Screen) []area {
-	var out []area
+// persistMove snapshots the settled position on the main thread and writes it
+// via settings.Edit only while the window is visible, normal and on-screen.
+func (h *host) persistMove(w *application.WebviewWindow) {
+	if !keepsPlace(runtime.GOOS, os.Getenv) {
+		return
+	}
+	var (
+		ok           bool
+		wd, ht, x, y int
+		areas        []area
+	)
+	application.InvokeSync(func() {
+		if h.main != w || h.gone.Load() == w || h.placed.Load() != w {
+			return
+		}
+		if w.IsFullscreen() || w.IsMinimised() || w.IsMaximised() || !w.IsVisible() {
+			return
+		}
+		wd, ht = w.Size()
+		if wd == 0 || ht == 0 {
+			return
+		}
+		x, y = w.Position()
+		areas, _ = screenWorkAreas(h.app.Screen.GetAll())
+		ok = true
+	})
+	if !ok {
+		return
+	}
+	if err := keepWindowPlace(x, y, wd, ht, areas); err != nil {
+		log.Println("window: keeping its place:", err)
+	}
+}
+
+// screenWorkAreas converts Wails' screens into the work areas openAt and
+// planWindow take, and returns the primary screen's work area (or the first
+// valid screen if none is marked primary).
+func screenWorkAreas(screens []*application.Screen) (out []area, primary area) {
 	for _, sc := range screens {
 		if sc != nil && sc.WorkArea.Width > 0 && sc.WorkArea.Height > 0 {
-			out = append(out, area{sc.WorkArea.X, sc.WorkArea.Y, sc.WorkArea.Width, sc.WorkArea.Height})
+			a := area{sc.WorkArea.X, sc.WorkArea.Y, sc.WorkArea.Width, sc.WorkArea.Height}
+			out = append(out, a)
+			if sc.IsPrimary || primary.w == 0 {
+				primary = a
+			}
 		}
 	}
-	return out
+	return out, primary
 }
 
 // mainRoom is the work area of the screen the main window is on, in the
