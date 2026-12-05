@@ -2177,15 +2177,16 @@ func withoutUnreadable(body, msg []byte) ([]byte, bool) {
 		// as the user's turn (withoutAgentMessages)
 		return withoutAgentMessages(body)
 	}
-	if !foreignReasoning.Match(msg) && !bodyHas(bytes.ToLower(msg), "not found") {
+	foreign := foreignReasoning.Match(msg)
+	if !foreign && !bodyHas(bytes.ToLower(msg), "not found") {
 		return nil, false
 	}
 	if m := unreadableItem.FindSubmatch(msg); m != nil {
-		if b, ok := withoutItem(body, string(m[1])); ok {
+		if b, ok := withoutItemAs(body, string(m[1]), foreign); ok {
 			return b, true
 		}
 	}
-	if foreignReasoning.Match(msg) {
+	if foreign {
 		return withoutSeals(body)
 	}
 	return nil, false
@@ -2297,6 +2298,16 @@ func agentMessageAsUser(item map[string]any) (map[string]any, bool) {
 // reached OpenAI as it was written) goes as the summary it holds, so
 // the turn keeps what came before.
 func withoutItem(body []byte, id string) ([]byte, bool) {
+	return withoutItemAs(body, id, false)
+}
+
+// withoutItemAs removes or sanitizes the input item of id. When foreign is
+// true (an encrypted_content verification/decryption refusal), non-sealed
+// items such as message, function_call and web_search_call lose only their
+// encrypted_content seal (withoutItemSeal) instead of being dropped whole,
+// sealed MESSAGE agent_messages are redacted with a note while NEW_TASK stays
+// intact, and both compaction and compaction_summary unpack Magpie summaries.
+func withoutItemAs(body []byte, id string, foreign bool) ([]byte, bool) {
 	var q map[string]json.RawMessage
 	if json.Unmarshal(body, &q) != nil {
 		return nil, false
@@ -2313,14 +2324,34 @@ func withoutItem(body []byte, id string) ([]byte, bool) {
 			Encrypted string `json:"encrypted_content"`
 		}
 		if json.Unmarshal(it, &t) == nil && t.ID == id {
-			found = true
-			if t.Type == "compaction" {
+			if slices.Contains(compactionKinds, t.Type) {
+				found = true
 				if msg, ours := codexsummary.Message(t.Encrypted); ours && msg != nil {
 					if b, err := json.Marshal(msg); err == nil {
 						kept = append(kept, b)
 					}
 				}
+				continue
 			}
+			if foreign && t.Type == "agent_message" {
+				if b, ok := withoutSealedAgentMessage(it, nil); ok {
+					kept = append(kept, b)
+					found = true
+				} else {
+					kept = append(kept, it)
+				}
+				continue
+			}
+			if foreign && !sealedKinds[t.Type] {
+				if b, ok := withoutItemSeal(it); ok {
+					kept = append(kept, b)
+					found = true
+				} else {
+					kept = append(kept, it)
+				}
+				continue
+			}
+			found = true
 			continue
 		}
 		kept = append(kept, it)

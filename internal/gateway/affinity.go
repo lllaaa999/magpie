@@ -1710,6 +1710,26 @@ func refuseOthers(key, who string, sent []byte) (any, all bool) {
 	return len(ss) > 0, len(ss) == len(out)
 }
 
+// refuseForeignCompaction notes compaction seals in sent not known to be
+// sealed by who as refused there, so a candidate with its own reasoning seals
+// drops a foreign compaction before discarding its own seals.
+func refuseForeignCompaction(key, who string, sent []byte) bool {
+	encs := sealedCompactions(sent)
+	if len(encs) == 0 {
+		return false
+	}
+	hs := make([][sha256.Size]byte, 0, len(encs))
+	for _, enc := range encs {
+		hs = append(hs, sha256.Sum256([]byte(enc)))
+	}
+	ss := othersSeals(who, hs)
+	if len(ss) == 0 {
+		return false
+	}
+	noteRefused(key, who, ss)
+	return true
+}
+
 // withoutSeals takes out of a Responses request's input what is sealed,
 // but a compaction, for one that can't read what another account sealed:
 // the sealed reasoning, the model's private notes to itself, the sealed

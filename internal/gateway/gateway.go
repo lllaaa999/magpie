@@ -4314,14 +4314,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	promptRead := s.inspectPrompt(tr, from, body, body, sentWhole)
 	var lastTried provider.Provider // the last try's, for its model's context window and the usage's endpoint
 	var skipped []string
-	sent := ""       // the reasoning the last try's model was asked for
-	wentAt := ""     // and the level that went, once translated (wireEffort, #1636)
-	wentTier := ""   // the service tier the last try went out at (noteWireTier, #1784)
-	wentAs := ""     // the model id the last try went out under, when another than its model (wireName)
-	where := ""      // the last try's provider.Where, for the usage
-	again := 0       // times the last one left has been tried again
-	planAgain := 0   // times a group's member was asked again in place for the Qwen Token Plan's concurrency 429 (qwenPlanBusy)
-	resealed := 0    // what of the conversation another account sealed was taken out: what it sealed (1), then all reasoning (2), then its compaction (3)
+	sent := ""        // the reasoning the last try's model was asked for
+	wentAt := ""      // and the level that went, once translated (wireEffort, #1636)
+	wentTier := ""    // the service tier the last try went out at (noteWireTier, #1784)
+	wentAs := ""      // the model id the last try went out under, when another than its model (wireName)
+	where := ""       // the last try's provider.Where, for the usage
+	again := 0        // times the last one left has been tried again
+	planAgain := 0    // times a group's member was asked again in place for the Qwen Token Plan's concurrency 429 (qwenPlanBusy)
+	resealed := 0     // per-candidate foreign-seal retry step: others' seals (1), foreign compaction (2), all reasoning/item seals (3), all compaction (4)
+	resealedIdx := -1 // candidate index resealed and resealedBody belong to
+	resealedFor := "" // candidate identity resealed and resealedBody belong to
+	var resealedBody []byte
 	repicked := 0    // times Copilot's Auto was asked again for a model the account is served
 	floored := false // the reply's length raised to what the provider takes
 	plainFor := ""   // the account and model asked again without effort updates (#617)
@@ -4939,7 +4942,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// when its body was written
 		var asking, asked, wrote atomic.Int64
 		var nt netTrace // where the try's time went (TryNet)
-		attemptBody := body
+		candKey := c.vendor() + "\x00" + c.model + "\x00" + c.effort
+		if i != resealedIdx || candKey != resealedFor {
+			resealedIdx, resealedFor, resealed, resealedBody = i, candKey, 0, nil
+		}
+		baseBody := body
+		if resealedBody != nil {
+			baseBody = resealedBody
+		}
+		attemptBody := baseBody
 		if from == provider.Responses {
 			// what another sealed, which this one refused earlier in the
 			// conversation, isn't sent to be refused again; its own is
@@ -4969,7 +4980,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				}
 				attemptBody = b
 			} else if in != nil && !*in {
-				attemptBody, _ = textOnlyBody(from, body) // omit images in prior turns and tool results
+				attemptBody, _ = textOnlyBody(from, baseBody) // omit images in prior turns and tool results
 			}
 		}
 		// a middleware's onProvider changes what this provider is sent
@@ -5794,12 +5805,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			resealed = 1
 			if others, all := refuseOthers(stuck, c.vendor(), attemptBody); others {
 				if all {
-					// nothing of its own kept: asked as without every seal,
-					// whoever is asked next, and only the compaction is
-					// left to take out
-					resealed = 2
-					if b, ok := withoutSeals(body); ok {
-						body = b
+					// nothing of its own kept for this candidate: strip seals
+					// only on this candidate's retry body so a later failover
+					// back to the original sealer still sees its own intact seals
+					resealed = 3
+					if b, ok := withoutSeals(baseBody); ok {
+						resealedBody = b
 					}
 				}
 				try.Fail = failForeign
@@ -5808,33 +5819,40 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				continue
 			}
 		}
-		if resealed < 3 && from == provider.Responses && !hw.passing && hw.code() >= 400 && foreignReasoning.Match(hw.errBody()) {
+		if resealed < 4 && from == provider.Responses && !hw.passing && hw.code() >= 400 && foreignReasoning.Match(hw.errBody()) {
 			// the conversation moved here from another account or vendor,
 			// whose seals this one can't read: asked again without them
 			// (its reasoning, and each message's, call's and web search's
 			// sealed copy, #3887), and what it refused isn't sent here
 			// again. xAI says so as a 400, or as the stream's error, which
-			// may be read as another status. Refused again, or with
-			// nothing else sealed to leave out, it's the compaction OpenAI
-			// sealed that goes (waroy: Codex compacted on GPT, then
-			// switched to Grok)
-			b, ok := []byte(nil), false
-			if resealed == 1 {
+			// may be read as another status. When this candidate still has
+			// its own seals kept (resealed == 1), drop any foreign compaction
+			// first before discarding its own seals; otherwise strip all seals,
+			// then the compaction (unless native compaction is on, #1099).
+			if resealed == 1 && checkpoint == nil && !s.compactsNatively(c.p, c.model) && refuseForeignCompaction(stuck, c.vendor(), attemptBody) {
 				resealed = 2
-				if b, ok = withoutSeals(body); ok {
+				try.Fail = failForeign
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+				i--
+				continue
+			}
+			b, ok := []byte(nil), false
+			if resealed < 3 {
+				resealed = 3
+				if b, ok = withoutSeals(baseBody); ok {
 					refused(stuck, c.vendor(), attemptBody, b)
 				}
 			}
 			// a compaction sealed where native compaction is on is never
 			// left out: its writer's refusal goes back as it came (#1099)
 			if !ok && checkpoint == nil && !s.compactsNatively(c.p, c.model) {
-				resealed = 3
-				if b, ok = withoutCompaction(body); ok {
+				resealed = 4
+				if b, ok = withoutCompaction(baseBody); ok {
 					refused(stuck, c.vendor(), attemptBody, b)
 				}
 			}
 			if ok {
-				body = b
+				resealedBody = b
 				try.Fail = failForeign
 				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 				i--

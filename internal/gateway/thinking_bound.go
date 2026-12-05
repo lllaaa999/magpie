@@ -49,10 +49,14 @@ var boundAt = lazyre.New(`messages\.(\d+)\.content\.(\d+)`)
 const thinkingRefusedMost = 1 << 14
 
 // thinkingOwner is who a refusal is remembered for: the provider, and the
-// account signed in to it.
+// account signed in to it or the API key fingerprint (so a refusal on one key
+// of a multi-key provider never strips another key's own valid signatures).
 func thinkingOwner(p provider.Provider) string {
-	if p.Account != nil {
+	if p.Account != nil && p.Account.User != "" {
 		return p.ID + "\x00" + p.Account.User
+	}
+	if id := provider.KeyID(p.Key); id != "" {
+		return p.ID + "\x00" + id
 	}
 	return p.ID
 }
