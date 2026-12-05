@@ -919,14 +919,14 @@ func affine(scope, mode string, rotate, spread, inOrder, hoursOver bool, in http
 		case rotate:
 			cs, pl = leastHeld(scope, key, cs, pl, false)
 		case (spread || mode == provider.AffinityStrict) && strings.Contains(key, "|agent:"):
-			// a subagent goes with its session's account, not to another
-			// as a session of its own: under Strict whatever the routing,
-			// its compaction included (Claude Code compacts a subagent's
-			// conversation under its agent id)
-			cs, pl = withLead(key, cs, pl)
+			// handled by withLead below without spreading this subagent
+			// as an independent session
 		case spread:
 			cs, pl, a.Spread = leastHeldAt(scope, key, cs, pl, true)
 		}
+	}
+	if !rotate && strings.Contains(key, "|agent:") {
+		cs, pl = withLead(scope, key, mode, sessionNamed(in), a, cs, pl)
 	}
 	if !rotate {
 		cs, pl = withSession(scope, key, sessionNamed(in), a, st, had, cs, pl)
@@ -1186,25 +1186,108 @@ func lastBehind(order []Weighed, i int) bool {
 	return i > 0 && i < len(order) && order[i].CreditsLast && !order[0].CreditsLast
 }
 
-// withLead puts first, for a subagent's conversation nobody has answered
-// yet (a key stickKey gave "|agent:"), the key or account its session's
-// lead is on, while that one is readyForNew: under spreadsSessions the
-// session keeps its account, subagents included, rather than a subagent
-// counted as a session of its own and sent to another.
-func withLead(key string, cs []candidate, pl planned) ([]candidate, planned) {
-	lead, _, _ := strings.Cut(key, "|agent:")
-	sticks.Lock()
-	st, ok := stickOf(lead)
-	sticks.Unlock()
-	if !ok || time.Since(st.at) > heldFor || len(pl.order) < len(cs) {
+// withLead keeps a subagent's conversation (a key stickKey gave "|agent:")
+// on the key or account its session's lead is on — whether the subagent runs
+// on the lead's model or another model (e.g., Sonnet/Haiku subagent of an Opus
+// lead, #606 / #5655), and across Session, Strict, and default Auto modes —
+// rather than splitting one session across two accounts and burning a second
+// 5-hour window / rebuilding prompt cache. Each subagent still keeps its own
+// "|agent:" stick key so small subagent turns never overwrite the lead's warm
+// cache stick. Under Auto, only a lead holding at least cacheWorth leads, and
+// only onto a readyForNew candidate; under Strict, the subagent pins strictly
+// to the lead's account (strictOnly) even past lowShare or at another effort.
+func withLead(scope, key, mode string, named bool, a *Affinity, cs []candidate, pl planned) ([]candidate, planned) {
+	if mode == provider.AffinityOff || mode == provider.AffinityTurn || len(cs) == 0 || len(pl.order) < len(cs) {
 		return cs, pl
 	}
-	for i := 1; i < len(cs); i++ {
-		if cs[i].who() == st.who && cs[i].model == st.model && cs[i].effort == st.effort && readyForNew(pl.order, i) {
-			cs = append(append([]candidate{cs[i]}, cs[:i]...), cs[i+1:]...)
-			pl.order = append(append([]Weighed{pl.order[i]}, pl.order[:i]...), pl.order[i+1:]...)
-			break
+	switch a.Why {
+	case "first", "gone", "cold", "no-cache":
+	default:
+		return cs, pl
+	}
+	lead, _, hasAgent := strings.Cut(key, "|agent:")
+	if !hasAgent {
+		return cs, pl
+	}
+	now := time.Now()
+	sticks.Lock()
+	st, ok := stickOf(lead)
+	sameScope := ok && now.Sub(st.at) <= heldFor
+	if !sameScope {
+		ok = false
+		if named {
+			id := strings.TrimPrefix(lead, scope+"|")
+			if id != lead && id != "" {
+				for k, cand := range sticks.m {
+					if !strings.HasSuffix(k, "|"+id) || strings.Contains(k, "|agent:") || now.Sub(cand.at) > heldFor {
+						continue
+					}
+					n := cand.cacheRead + cand.cacheWrite
+					if mode == "" && n < cacheWorth {
+						continue
+					}
+					cur := st.cacheRead + st.cacheWrite
+					if !ok || n > cur || (n == cur && cand.at.After(st.at)) {
+						st, ok = cand, true
+					}
+				}
+			}
 		}
+	}
+	sticks.Unlock()
+	if !ok {
+		return cs, pl
+	}
+	if mode == "" && st.cacheRead+st.cacheWrite < cacheWorth {
+		return cs, pl
+	}
+	find := func(match func(candidate) bool) int {
+		for i, c := range cs {
+			if !match(c) {
+				continue
+			}
+			if mode == provider.AffinityStrict {
+				if !pl.order[i].Aside {
+					return i
+				}
+				continue
+			}
+			if i == 0 || readyForNew(pl.order, i) {
+				return i
+			}
+		}
+		return -1
+	}
+	at := -1
+	if sameScope {
+		at = find(func(c candidate) bool {
+			return c.who() == st.who && c.model == st.model && c.effort == st.effort
+		})
+	}
+	if at < 0 {
+		at = find(func(c candidate) bool {
+			return c.who() == st.who && c.model == cs[0].model && c.effort == cs[0].effort
+		})
+	}
+	if at < 0 {
+		return cs, pl
+	}
+	if mode == provider.AffinityStrict {
+		a.Kept, a.Why = true, "strict"
+		if at > 0 {
+			weightedKept(cs[0], cs[at])
+		}
+		return strictOnly(cs, pl, at)
+	}
+	if at > 0 {
+		cs = append(append([]candidate{cs[at]}, cs[:at]...), cs[at+1:]...)
+		pl.order = append(append([]Weighed{pl.order[at]}, pl.order[:at]...), pl.order[at+1:]...)
+		for j := range pl.order {
+			pl.order[j].Turn = false
+		}
+	}
+	if at > 0 || pl.order[0].Rest == nil {
+		a.Kept, a.Why, a.LeadModel, a.Spread = false, "lead", st.model, 0
 	}
 	return cs, pl
 }

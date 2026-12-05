@@ -4257,7 +4257,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		poolRouting, poolGroup = g.Routing, &g
 	}
 	leastHeldIt := aff.Why == "first" && (rotate || spread)
-	reorder := !aff.Kept && aff.Why != "strict" && pin == "" && leadAccount == "" && checkpoint == nil && !leastHeldIt
+	reorder := !aff.Kept && aff.Why != "strict" && aff.Why != "lead" && pin == "" && leadAccount == "" && checkpoint == nil && !leastHeldIt
 	cands, pl, unburst := burstSpread(poolRouting, poolGroup, hit != nil && hit.Use != "", reorder, cands, pl)
 	defer unburst()
 	// of those resting, only the one back soonest is asked (#1799); the
